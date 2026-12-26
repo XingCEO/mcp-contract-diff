@@ -5,6 +5,28 @@ def pointer(value):
     return str(value).replace("~", "~0").replace("/", "~1")
 
 
+def _json_key(value):
+    """Hashable instance equality, JSON Schema Core 2020-12 section 4.2.2."""
+    if isinstance(value, dict):
+        return ("object", frozenset((k, _json_key(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return ("array", tuple(_json_key(v) for v in value))
+    # Python treats True == 1 and False == 0. JSON has distinct booleans,
+    # but integral and floating-point representations can be the same number.
+    if isinstance(value, bool):
+        return ("boolean", value)
+    return value
+
+
+def _enum(schema, path):
+    if "enum" not in schema:
+        return None
+    values = schema["enum"]
+    if not isinstance(values, list):
+        raise ValueError(f"{path}/enum must be an array")
+    return {_json_key(value) for value in values}
+
+
 def analyze(data):
     findings = []
 
@@ -21,10 +43,9 @@ def analyze(data):
         return result
 
     def compare(tool, old, new, path, output=False):
-        if old == new:
-            return
         if not isinstance(old, dict) or not isinstance(new, dict):
-            emit(tool, path, "review", "Boolean or non-object schema changed")
+            if _json_key(old) != _json_key(new):
+                emit(tool, path, "review", "Boolean or non-object schema changed")
             return
         ot, nt = old.get("type"), new.get("type")
         if ot != nt:
@@ -40,22 +61,11 @@ def analyze(data):
                 + field,
             )
         if "enum" in old or "enum" in new:
-            old_enum, new_enum = old.get("enum"), new.get("enum")
-            import json
-
-            canon = lambda items: {json.dumps(v, sort_keys=True) for v in items}
-            incompatible = (
-                (
-                    old_enum is not None
-                    and (new_enum is None or not canon(new_enum) <= canon(old_enum))
-                )
-                if output
-                else (
-                    new_enum is not None
-                    and (old_enum is None or not canon(old_enum) <= canon(new_enum))
-                )
-            )
-            if incompatible:
+            old_enum, new_enum = _enum(old, path), _enum(new, path)
+            # A missing enum allows all values. Inputs may expand and outputs
+            # may narrow without invalidating an existing caller.
+            allowed, required = (old_enum, new_enum) if output else (new_enum, old_enum)
+            if allowed is not None and (required is None or not required <= allowed):
                 emit(
                     tool,
                     path + "/enum",
@@ -113,26 +123,24 @@ def analyze(data):
             "default",
         }
         for key in sorted((old.keys() | new.keys()) - handled):
-            if old.get(key) != new.get(key):
+            if key not in old or key not in new or _json_key(old[key]) != _json_key(new[key]):
                 emit(
                     tool,
                     path + "/" + pointer(key),
                     "review",
                     "Constraint changed; compatibility requires review",
                 )
-        if output and old.get("additionalProperties") != new.get(
-            "additionalProperties"
-        ):
+        extra_changed = _json_key(old.get("additionalProperties")) != _json_key(
+            new.get("additionalProperties")
+        )
+        if output and extra_changed:
             emit(
                 tool,
                 path + "/additionalProperties",
                 "review",
                 "Output object openness changed",
             )
-        if (
-            isinstance(new.get("additionalProperties"), dict)
-            and old.get("additionalProperties") != new["additionalProperties"]
-        ):
+        if isinstance(new.get("additionalProperties"), dict) and extra_changed:
             emit(
                 tool,
                 path + "/additionalProperties",
